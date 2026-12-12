@@ -69,12 +69,18 @@ def main() -> None:
 
     enc = "none"
     try:
-        cfg = json.load(open(GEN_CFG, encoding="utf-8"))
-        for ib in cfg.get("inbounds", []):
-            if ib.get("protocol") == "vless":
-                enc = ib.get("settings", {}).get("encryption", "none")
+        # клиентский ML-KEM-ключ хранится в БД (inbounds.settings.encryption);
+        # в сгенерированном config.json там может быть "none"
+        row = cur.execute("SELECT settings FROM inbounds WHERE protocol=?", ("vless",)).fetchone()
+        if row:
+            enc = json.loads(row[0]).get("encryption", "none")
+        if enc == "none":
+            cfg = json.load(open(GEN_CFG, encoding="utf-8"))
+            for ib in cfg.get("inbounds", []):
+                if ib.get("protocol") == "vless":
+                    enc = ib.get("settings", {}).get("encryption", "none")
     except Exception as exc:  # noqa: BLE001
-        print(f"WARN: не удалось прочитать {GEN_CFG}: {exc}")
+        print(f"WARN: не удалось получить ENC: {exc}")
     con.close()
 
     print("Клиент создан. Параметры для IN-ноды:")

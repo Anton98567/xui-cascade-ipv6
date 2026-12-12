@@ -16,6 +16,7 @@ XRAY_CFG="${XRAY_CFG:-/usr/local/x-ui/bin/config.json}"
 BACKUP_DIR="${XUI_AI_BACKUP_DIR:-/root/bak-3xui}"
 
 CASCADE_UUID="${CASCADE_UUID:-}"
+CASCADE_DIAL="${CASCADE_DIAL:-}"
 CASCADE_ADDR="${CASCADE_ADDR:-}"
 CASCADE_SNI="${CASCADE_SNI:-}"
 CASCADE_PORT="${CASCADE_PORT:-443}"
@@ -42,8 +43,11 @@ Usage: xui-cascade-v6-patch.sh <apply|remove|status|test>
 
 Environment (apply):
   CASCADE_UUID=<uuid>      uuid of the cascade client on the OUT node (required)
-  CASCADE_ADDR=<ipv6>      global IPv6 of the OUT node (required)
-  CASCADE_SNI=<domain>     PRIMARY_DOMAIN of the OUT node (required)
+  CASCADE_DIAL=<domain>    PRIMARY_DOMAIN of the OUT node used as dial address (recommended;
+                           forces AAAA via sockopt UseIPv6 — link stays IPv6)
+  CASCADE_ADDR=<ipv6>      global IPv6 of the OUT node (DEPRECATED: IPv6 literal in the
+                           outbound address breaks DOWNLINK data in newer Xray builds!)
+  CASCADE_SNI=<domain>     PRIMARY_DOMAIN of the OUT node (required, TLS SNI)
   CASCADE_PORT=<port>      (default 443)
   CASCADE_PATH=<path>      (default /Stream-One-Path/)
   CASCADE_ENC=<string>     client-side ML-KEM encryption string (default "none")
@@ -92,13 +96,15 @@ outbounds = cfg.setdefault("outbounds", [])
 rules     = cfg.setdefault("routing", {}).setdefault("rules", [])
 
 if mode == "add":
+    dial = os.environ.get("CASCADE_DIAL", "") or os.environ.get("CASCADE_ADDR", "")
+    sockopt = {"domainStrategy": "UseIPv6"} if os.environ.get("CASCADE_DIAL") else {}
     outbounds[:] = [o for o in outbounds if o.get("tag") != tag]
     outbounds.append({
         "tag": tag,
         "protocol": "vless",
         "settings": {
             "vnext": [{
-                "address": os.environ["CASCADE_ADDR"],
+                "address": dial,
                 "port": int(os.environ["CASCADE_PORT"]),
                 "users": [{
                     "id": os.environ["CASCADE_UUID"],
@@ -110,6 +116,7 @@ if mode == "add":
         "streamSettings": {
             "network": "xhttp",
             "security": "tls",
+            **({"sockopt": sockopt} if sockopt else {}),
             "tlsSettings": {
                 "serverName": os.environ["CASCADE_SNI"],
                 "fingerprint": os.environ["CASCADE_FP"],
@@ -140,7 +147,12 @@ if mode == "add":
         },
     })
     rules[:] = [r for r in rules if r.get("ruleTag") != rule]
-    rules.insert(0, {
+    # правило каскада — после служебных (api/dns), но выше всех трафиковых
+    pos = 0
+    for i, r in enumerate(rules):
+        if r.get("outboundTag") == "api" or r.get("ruleTag") == "xui-dns-allow":
+            pos = i + 1
+    rules.insert(pos, {
         "type": "field",
         "ruleTag": rule,
         "network": "tcp,udp",
@@ -177,9 +189,11 @@ c = json.load(open(sys.argv[1], encoding="utf-8"))
 tag, rule = sys.argv[2], sys.argv[3]
 assert any(o.get("tag") == tag for o in c.get("outbounds", [])), "outbound missing"
 assert any(r.get("ruleTag") == rule for r in c.get("routing", {}).get("rules", [])), "rule missing"
-r = [x for x in c.get("routing", {}).get("rules", []) if x.get("ruleTag") == rule][0]
-assert c["routing"]["rules"][0].get("ruleTag") == rule, "cascade rule is not first"
-print("cascade rule is FIRST in routing rules — OK")
+order = [x.get("ruleTag") or x.get("outboundTag") for x in c.get("routing", {}).get("rules", [])]
+idx = [i for i, x in enumerate(c.get("routing", {}).get("rules", [])) if x.get("ruleTag") == rule][0]
+warp_idx = [i for i, x in enumerate(c.get("routing", {}).get("rules", [])) if x.get("outboundTag") == "warp"]
+assert all(i > idx for i in warp_idx), "cascade rule must precede warp/aegis rules"
+print("cascade rule precedes warp rules — OK; order:", order)
 PY
 }
 
@@ -339,10 +353,15 @@ cmd_apply() {
   check_root
   [[ -f "$DB" ]] || die "DB not found: $DB (override XUI_DB)"
   [[ -x "$XRAY_BIN" ]] || die "Xray not found: $XRAY_BIN"
-  [[ -n "$CASCADE_UUID" && -n "$CASCADE_ADDR" && -n "$CASCADE_SNI" ]] \
-    || die "нужны CASCADE_UUID, CASCADE_ADDR, CASCADE_SNI (см. usage)"
-  [[ "$CASCADE_ADDR" == *:* ]] || die "CASCADE_ADDR должен быть IPv6"
-  export CASCADE_UUID CASCADE_ADDR CASCADE_SNI CASCADE_PORT CASCADE_PATH CASCADE_ENC CASCADE_FLOW CASCADE_FP
+  [[ -n "$CASCADE_UUID" && -n "$CASCADE_SNI" ]] \
+    || die "нужны CASCADE_UUID, CASCADE_SNI (см. usage)"
+  [[ -n "$CASCADE_DIAL" || -n "$CASCADE_ADDR" ]] \
+    || die "нужен CASCADE_DIAL (домен OUT, рекомендуется) или CASCADE_ADDR (см. usage)"
+  if [[ -z "$CASCADE_DIAL" && -n "$CASCADE_ADDR" ]]; then
+    log "WARN: используется IPv6-литерал — в новых сборках Xray это ломает приём данных;"
+    log "WARN: рекомендуется CASCADE_DIAL=<домен OUT> (линк останется по IPv6, UseIPv6)"
+  fi
+  export CASCADE_UUID CASCADE_DIAL CASCADE_ADDR CASCADE_SNI CASCADE_PORT CASCADE_PATH CASCADE_ENC CASCADE_FLOW CASCADE_FP
   backup
   systemctl stop "$SERVICE"
   export CASCADE_MODE=add CASCADE_DB="$DB" CASCADE_TAG="$TAG" CASCADE_RULETAG="$RULE_TAG"
@@ -360,7 +379,7 @@ cmd_apply() {
     rollback
     die "rolled back: invalid generated config"
   fi
-  log "done: весь трафик -> $TAG -> [$CASCADE_ADDR]:$CASCADE_PORT (SNI $CASCADE_SNI)"
+  log "done: весь трафик -> $TAG -> ${CASCADE_DIAL:-[$CASCADE_ADDR]}:$CASCADE_PORT (SNI $CASCADE_SNI)"
   if [[ "${XUI_AI_SKIP_TEST:-0}" != "1" ]]; then cmd_test || true; fi
 }
 

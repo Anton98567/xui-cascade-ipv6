@@ -117,16 +117,22 @@ curl -6 -s https://api6.ipify.org   # должен вернуть ваш IPv6
 Ключевой файл — `auto_deploy.sh` (скачивается с вашего зеркала в `run-chain.sh`).
 Его нужно **пропатчить под «только VLESS»** и запустить цепочку.
 
-### 4.1. Патч auto_deploy (отключить Hysteria2)
+### 4.1. Патч auto_deploy (отключить Hysteria2 + свои домены)
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Anton98567/xui-cascade-ipv6/main/scripts/patch-auto-deploy-vless.sh -o patch-auto-deploy-vless.sh
+curl -fsSL https://raw.githubusercontent.com/Anton98567/xui-cascade-ipv6/main/scripts/patch-auto-deploy-domains.sh -o patch-auto-deploy-domains.sh
 curl -fsSL <URL_ВАШЕГО_ЗЕРКАЛА>/auto_deploy.sh -o auto_deploy.sh
-bash patch-auto-deploy-vless.sh auto_deploy.sh auto_deploy_patched.sh
+bash patch-auto-deploy-vless.sh auto_deploy.sh auto_step1.sh
+bash patch-auto-deploy-domains.sh auto_step1.sh auto_deploy_patched.sh
 ```
 
-Что делает патч: `ENABLE_HY2=0` + условная привязка клиентов к hy2-инбаунду
-(без неё INSERT с NULL ломает создание клиентов).
+Что делают патчи:
+* `vless`: `ENABLE_HY2=0` + условная привязка клиентов к hy2-инбаунду (без неё
+  INSERT с NULL ломает создание клиентов);
+* `domains`: принудительный выбор доменов через env при запуске авто-деплоя
+  (`AUTO_PRIMARY_DOMAIN`, `AUTO_AGH_DOMAIN`) — вместо случайного из кандидатов.
+  Домен ОБЯЗАН резолвиться в IP сервера (проверить `dig +short A <домен>`).
 
 ### 4.2. Запуск цепочки
 
@@ -136,10 +142,10 @@ warp-monitor → xui-export; при `RUN_AI=1` — ещё и AI-патчи (то
 
 ```bash
 # на OUT (AI-патчи включены):
-RUN_AI=1 AUTO_DEPLOY=./auto_deploy_patched.sh bash run-chain.sh 2>&1 | tee install-chain.log
+RUN_AI=1 AUTO_PRIMARY_DOMAIN=<домен_OUT> AUTO_DEPLOY=./auto_deploy_patched.sh bash run-chain.sh 2>&1 | tee install-chain.log
 
 # на IN (AI-патчи НЕ нужны — AI идёт через OUT!):
-RUN_AI=0 AUTO_DEPLOY=./auto_deploy_patched.sh bash run-chain.sh 2>&1 | tee install-chain.log
+RUN_AI=0 AUTO_PRIMARY_DOMAIN=<домен_IN> AUTO_DEPLOY=./auto_deploy_patched.sh bash run-chain.sh 2>&1 | tee install-chain.log
 ```
 
 В конце выводятся учётные данные панели 3x-ui (они же в `/root/vpn_credentials.txt`).
@@ -186,7 +192,7 @@ python3 get_out_params.py    # ENC / PATH / MODE / HOST из сгенериро�
 
 ```bash
 CASCADE_UUID=<uuid_из_шага_3> \
-CASCADE_ADDR=<IPv6_OUT> \
+CASCADE_DIAL=<домен_OUT> \
 CASCADE_SNI=<домен_OUT> \
 CASCADE_ENC=<mlkem768x25519plus.native.0rtt.…> \
 CASCADE_EXPECT_V4=<IPv4_OUT> \
@@ -194,14 +200,20 @@ CASCADE_EXPECT_V6=<IPv6_OUT> \
   bash xui-cascade-v6-patch.sh apply
 ```
 
+> ⚠️ **Используйте `CASCADE_DIAL` (домен OUT), НЕ `CASCADE_ADDR` (IPv6-литерал)!**
+> В новых сборках Xray IPv6-литерал в адресе outbound ломает ПРИЁМ данных
+> (запросы уходят, ответы — нет). Домен + `sockopt.domainStrategy: UseIPv6`
+> даёт тот же линк по IPv6 (форс AAAA), но работает корректно.
+> `CASCADE_ADDR` оставлен для старых сборок и помечен deprecated.
+
 Скрипт (в стиле `xui-*-v6-patch`): бэкап БД+шаблона в `/root/bak-3xui` →
 остановка x-ui → в шаблон добавляются:
 
 * outbound `cascade-vps2`: `vless` + `xhttp` (stream-one, padding
   `X-Amz-Meta-Trace 120-1120`, xmux) + `tls` (SNI = домен OUT, uTLS-fingerprint
-  `firefox`, ALPN h2) → `[IPv6_OUT]:443`;
-* правило `xui-cascade-v6` **самым верхом** (после служебных api/dns):
-  весь трафик → `cascade-vps2`;
+  `firefox`, ALPN h2) → домен OUT:443 с `UseIPv6` (линк по IPv6);
+* правило `xui-cascade-v6` — после служебных (`api`, `xui-dns-allow`) и **выше**
+  всех трафиковых (aegis/warp): весь клиентский трафик → `cascade-vps2`;
 
 далее restart, валидация сгенерированного конфига Xray'ем, авто-откат при
 ошибке и E2E-тест.
@@ -250,13 +262,18 @@ accepted tcp:yandex.ru:443 [in-xhttp-stream -> warp] email: cascade-vps1
 
 ## 10. Известные особенности и грабли
 
-1. **AAAA-only домены** (`api6.ipify.org`, `ipv6.google.com` и т.п.) через каскад
-   могут не открываться: в Xray этой сборки «serial query mode» при пустом
-   A-ответе затирает AAAA в кэше (`features/dns: empty response`), а в пути через
-   VLESS-inbound отсутствует fallback на системный дозвон (в локальном SOCKS-пути
-   он есть). Dual-stack сайты (99,9% интернета) и AI-домены (у них свой DNS-профиль
-   `UseIPv6`) работают штатно. Обход: добавить для проблемного домена статическую
-   запись в `dns.hosts` шаблона или отдельный DNS-сервер с `queryStrategy: UseIPv6`.
+1. **⚠️ IPv6-литерал в адресе outbound ЛОМАЕТ приём данных** (прецедент 12.12.2026,
+   новые сборки Xray): запросы через каскад уходят и выполняются на OUT (видно в
+   логе OUT: `received request … connection opened`), но ответы до клиента не
+   доходят (curl — пусто/таймаут). Лечение: адрес outbound — **домен OUT** +
+   `sockopt.domainStrategy: "UseIPv6"` (форс AAAA — линк остаётся по IPv6).
+   Диагноз ставится исключением: standalone-конфиг с доменом работает, с
+   литералом — нет. `xui-cascade-v6-patch.sh` теперь использует `CASCADE_DIAL`.
+2. **AAAA-only домены** (`api6.ipify.org` и т.п.): на старых сборках Xray через
+   каскад могли не открываться («serial query mode» затирал AAAA пустым
+   A-ответом). На сборках 12.2026 не воспроизводится (api6/ipv6.google работают).
+   Если повстречается — статическая запись в `dns.hosts` или DNS-сервер с
+   `queryStrategy: UseIPv6` для домена.
 2. **WARP из РФ не регистрируется**: DPI-блок `api.cloudflareclient.com` /
    `engage.cloudflareclient.com` по IPv4 (по IPv6 API доступен, но warp-svc его
    не использует). Симптом: `warp-cli registration new` → «Failed to communicate
@@ -291,12 +308,13 @@ accepted tcp:yandex.ru:443 [in-xhttp-stream -> warp] email: cascade-vps1
 
 ```
 scripts/
-├── xui-cascade-v6-patch.sh   — каскад на IN (apply/remove/status/test, авто-откат)
-├── run-chain.sh              — цепочка установки стека (тюнинг + installers + опц. AI)
-├── patch-auto-deploy-vless.sh— патч auto_deploy.sh под «только VLESS»
-├── create_cascade_client.py  — служебный клиент каскада на OUT (uuid + ML-KEM)
-├── get_out_params.py         — чтение параметров xHTTP (ENC/PATH/MODE/HOST)
-└── diag_socks.sh             — E2E-диагностика через каскад
+├── xui-cascade-v6-patch.sh    — каскад на IN (apply/remove/status/test, авто-откат)
+├── run-chain.sh               — цепочка установки стека (тюнинг + installers + опц. AI)
+├── patch-auto-deploy-vless.sh — патч auto_deploy.sh под «только VLESS»
+├── patch-auto-deploy-domains.sh — патч auto_deploy.sh: свои домены (AUTO_PRIMARY_DOMAIN)
+├── create_cascade_client.py   — служебный клиент каскада на OUT (uuid + ML-KEM из БД)
+├── get_out_params.py          — чтение параметров xHTTP (ENC/PATH/MODE/HOST)
+└── diag_socks.sh              — E2E-диагностика через каскад
 ```
 
 Лицензия: MIT.
